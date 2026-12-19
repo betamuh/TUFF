@@ -72,10 +72,7 @@ public enum TokenDecoding: String, Sendable {
 /// user content is accepted as a trusted-input research-runtime limitation.
 public struct GFTokenizer: @unchecked Sendable {
     public static let modelID = "google/gemma-4-26B-A4B-it"
-    public static let chatTemplateIdentity = "gemma4-it-text-no-tools-v1"
     public static let toolChatTemplateIdentity = "gemma4-it-tools-jinja-v2-schema-unions"
-    public static let harmonyChatTemplateIdentity = "gpt-oss-harmony-v2-native-headers"
-    public static let minimaxChatTemplateIdentity = "minimax-m2.7-v2-native-tool-xml"
 
     public let dialect: ChatDialect
     /// Decoder pipeline declared by the installed `tokenizer.json`.
@@ -171,12 +168,66 @@ public struct GFTokenizer: @unchecked Sendable {
         return hasTokenizerJSON(in: overrideURL, fileManager: fileManager) ? overrideURL : nil
     }
 
-    static func loadUncached(pretrained modelID: String = Self.modelID) async throws -> GFTokenizer {
-        try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
+    static func loadUncached(pretrained modelID: String = Self.modelID,
+                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
+        // The Hub client checks the network before it reads its own snapshot,
+        // so a cached tokenizer can still time out on a bad connection. Read a
+        // snapshot from disk once a download of it is known to have finished.
+        if let cached = cachedPretrainedFolder(modelID: modelID, environment: environment) {
+            return try await loadUncached(from: cached, environment: environment)
+        }
+        // Download online only, so a successful return means every file the
+        // Hub lists arrived, and mark the folder complete. On any failure the
+        // Hub's own path (including its offline mode) decides, as before.
+        let online = HubApi(useOfflineMode: false)
+        try? FileManager.default.removeItem(at: online.localRepoLocation(Hub.Repo(id: modelID))
+            .appendingPathComponent(pretrainedSnapshotMarker))
+        if let folder = try? await online.snapshot(from: Hub.Repo(id: modelID),
+                                                   matching: pretrainedSnapshotFiles) {
+            markPretrainedSnapshotComplete(folder)
+            return try await loadUncached(from: folder, environment: environment)
+        }
+        return try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
     }
 
-    static func loadUncached(from folder: URL) async throws -> GFTokenizer {
-        try await make(from: LanguageModelConfigurationFromHub(modelFolder: folder))
+    /// The files `LanguageModelConfigurationFromHub` downloads for a tokenizer.
+    static let pretrainedSnapshotFiles = [
+        "config.json", "tokenizer_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.json",
+    ]
+
+    /// Hidden, so the Hub's offline mode, which wants download metadata for
+    /// every visible file, skips it.
+    static let pretrainedSnapshotMarker = ".tuff-tokenizer-snapshot-complete"
+
+    static func markPretrainedSnapshotComplete(_ folder: URL) {
+        try? Data().write(to: folder.appendingPathComponent(pretrainedSnapshotMarker), options: .atomic)
+    }
+
+    /// The Hub snapshot of `modelID` when a download of it finished, which an
+    /// interrupted one never marks. `TUFF_TOKENIZER_HUB_REFRESH=1` skips it.
+    static func cachedPretrainedFolder(modelID: String,
+                                       environment: [String: String] = ProcessInfo.processInfo.environment,
+                                       hubApi: HubApi = .shared,
+                                       fileManager: FileManager = .default) -> URL? {
+        guard environment["TUFF_TOKENIZER_HUB_REFRESH"] != "1" else { return nil }
+        let folder = hubApi.localRepoLocation(Hub.Repo(id: modelID))
+        for name in [pretrainedSnapshotMarker, "tokenizer.json", "tokenizer_config.json"] {
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: folder.appendingPathComponent(name).path,
+                                         isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { return nil }
+        }
+        return folder
+    }
+
+    static func loadUncached(from folder: URL,
+                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
+        if TokenizerFiles.isEnabled(environment: environment),
+           let files = TokenizerFiles.load(folder: folder) {
+            defer { TokenizerFiles.releaseInBackground(files) }
+            return try make(declaredConfig: files.tokenizerConfig, tokenizerData: files.tokenizerData)
+        }
+        return try await make(from: LanguageModelConfigurationFromHub(modelFolder: folder))
     }
 
     /// Build from the raw tokenizer configs so the decoder pipeline and the
@@ -186,8 +237,11 @@ public struct GFTokenizer: @unchecked Sendable {
         guard let declaredConfig = try await hub.tokenizerConfig else {
             throw GFTokenizerError.missingTokenizerConfig
         }
-        let tokenizerConfig = registeredTokenizerClass(declaredConfig)
-        let tokenizerData = try await hub.tokenizerData
+        return try make(declaredConfig: declaredConfig, tokenizerData: try await hub.tokenizerData)
+    }
+
+    private static func make(declaredConfig: Config, tokenizerData: Config) throws -> GFTokenizer {
+        let tokenizerConfig = preservingNullToolArguments(in: registeredTokenizerClass(declaredConfig))
         let underlying = try AutoTokenizer.from(
             tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData)
         return try GFTokenizer(tokenizer: underlying, tokenizerData: tokenizerData,
@@ -201,6 +255,29 @@ public struct GFTokenizer: @unchecked Sendable {
         guard config.tokenizerClass.string() == "Qwen3_5Tokenizer",
               var values = config.dictionary() else { return config }
         values["tokenizer_class"] = Config("Qwen2Tokenizer")
+        return Config(values)
+    }
+
+    /// Gemma 4's pinned template renders a null tool argument as nothing when
+    /// it replays a tool call, so the model reads `{key:}`. Upstream's later
+    /// template prints `null`; apply that branch in memory.
+    static func preservingNullToolArguments(in tokenizerConfig: Config) -> Config {
+        let legacy = """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is string -%}
+        """
+        guard var template = tokenizerConfig.chatTemplate.string(),
+              let legacyBranch = template.range(of: legacy),
+              var values = tokenizerConfig.dictionary() else {
+            return tokenizerConfig
+        }
+        template.replaceSubrange(legacyBranch, with: """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is none -%}
+                {{- 'null' -}}
+            {%- elif argument is string -%}
+        """)
+        values["chat_template"] = Config(template)
         return Config(values)
     }
 

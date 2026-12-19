@@ -13,10 +13,6 @@ public struct RemoteImage: Equatable, Sendable {
         self.mediaType = mediaType
     }
 
-    /// The formats every provider here accepts. Anything else is re-encoded
-    /// as PNG on this Mac first.
-    static let sendableTypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]
-
     /// Reads a staged image. Formats providers do not take, such as HEIC, are
     /// converted to PNG; an unreadable file fails rather than being dropped.
     public static func load(_ url: URL) throws -> RemoteImage {
@@ -170,6 +166,8 @@ public struct RemoteChatRequest: Equatable, Sendable {
 public enum RemoteStreamEvent: Equatable, Sendable {
     case text(String)
     case reasoning(String)
+    /// The provider opened a tool call and is streaming its arguments.
+    case preparingToolCall
     /// A complete call whose arguments parsed as a JSON object.
     case toolCall(InferenceToolCall)
     case finished(RemoteCompletion)

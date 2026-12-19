@@ -612,7 +612,7 @@ public actor InferenceEngineStore {
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             var hash = SHA256()
             var readBytes: UInt64 = 0
-            while let bytes = try handle.read(upToCount: 1 << 20), !bytes.isEmpty {
+            while let bytes = try handle.read(upToCount: 4 << 20), !bytes.isEmpty {
                 try Task.checkCancellation()
                 let sum = readBytes.addingReportingOverflow(UInt64(bytes.count))
                 guard !sum.overflow, sum.partialValue <= file.bytes else {

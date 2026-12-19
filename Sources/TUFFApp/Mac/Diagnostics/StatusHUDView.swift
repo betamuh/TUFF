@@ -17,6 +17,10 @@ struct StatusHUDView: View {
     /// With the sidebar collapsed, the top of the row below the traffic
     /// lights that holds the sidebar toggle and the strip.
     static let collapsedTop: CGFloat = 40
+    /// Fixed clearance keeps the first message still when the sidebar moves.
+    static let topClearance = collapsedTop + stripHeight
+    /// Where the strip's top edge sits.
+    static func top(collapsed: Bool) -> CGFloat { collapsed ? collapsedTop : contentInset }
 
     var body: some View {
         let collapsed = sidebarIsHidden
@@ -24,16 +28,11 @@ struct StatusHUDView: View {
             // Same height whether or not the sidebar is shown. Collapsed, it
             // only moves right to make room for the small sidebar toggle,
             // centred beside it.
-            .padding(.top, collapsed ? Self.collapsedTop : Self.contentInset)
+            .padding(.top, Self.top(collapsed: collapsed))
             .padding(.leading, collapsed
                      ? Self.contentInset + SidebarToggleButton.collapsedSize + 10
                      : Self.contentInset)
             .padding(.trailing, Self.contentInset)
-            // The extra top room when collapsed comes out of the bottom
-            // spacing, so the strip's total height, and with it the space
-            // held above the conversation, never changes. It did, and the
-            // conversation jumped a line while the sidebar slid.
-            .padding(.bottom, collapsed ? 12 - (Self.collapsedTop - Self.contentInset) : 12)
             .animation(TUFFMotion.sidebar, value: collapsed)
             // No surface behind the strip: the transcript scrolls under it,
             // and the glass blurs it.
@@ -68,10 +67,18 @@ struct StatusHUDView: View {
         .animation(TUFFMotion.standard, value: model.canUnloadModel)
         .animation(TUFFMotion.standard, value: showsMetrics)
         .animation(TUFFMotion.standard, value: noticeCenter.current?.id)
+        // The file cache changes while the model sits idle, when no reply is
+        // sampling, so the memory figure re-measures on its own.
+        .task(id: showsMetrics) {
+            while showsMetrics, !Task.isCancelled {
+                model.refreshModelMemory()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
         .padding(.leading, 18)
         .padding(.trailing, 14)
         .padding(.vertical, 10)
-        .tuffChrome(Capsule())
+        .floatingChatHeader(Capsule())
     }
 
     /// Unloading is what actually returns the model's memory, so the control
@@ -115,18 +122,17 @@ struct StatusHUDView: View {
         return "\u{2014}"
     }
 
-    /// `phys_footprint`: what this process is charged. Measured, not assumed —
-    /// the model and image tower weights are memory-mapped and read by the GPU,
-    /// and no per-process counter attributes them: 1,144 MB of tower retained
-    /// moves the footprint by 5 MB. Those bytes are page cache, owned by the
-    /// kernel and reclaimable, so the popover explains them in words and the
-    /// diagnostics section carries their measured row.
+    /// Everything the model has in RAM: the inference process's footprint
+    /// plus the model's files in the file cache. The footprint alone left out
+    /// the mapped weights and cached experts, so a 31 GB model running from
+    /// RAM read under 1 GB.
     private var memoryText: String {
-        MetricFormat.memory(model.currentProcessMemoryBytes)
+        MetricFormat.memory(model.currentModelMemoryBytes)
     }
 
     private var memoryHelp: String {
-        MemoryFootprintExplanation.text(chargedBytes: model.currentProcessMemoryBytes)
+        MemoryFootprintExplanation.text(chargedBytes: model.currentProcessMemoryBytes,
+                                        modelFileBytes: model.currentModelFileBytes)
     }
 
     /// Only while a model is loaded: the last reply's numbers would
@@ -201,6 +207,41 @@ private struct PulsingDot: View {
                 dot.opacity(opacity)
             } animation: { _ in
                 .easeInOut(duration: 0.7)
+            }
+    }
+}
+
+/// The surface of the controls that float over the top of the transcript.
+/// The same card colour and edge as the message box and the sidebar's
+/// controls, a little more see-through, over a blur: the messages scrolling
+/// underneath show through softly. System glass was tried and came out a
+/// milky grey that matched nothing else in either appearance. Reduce
+/// Transparency gets the solid card.
+extension View {
+    func floatingChatHeader<S: Shape>(_ shape: S) -> some View {
+        modifier(ChatHeaderSurface(shape: shape))
+    }
+}
+
+private struct ChatHeaderSurface<S: Shape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if reduceTransparency {
+                    shape.fill(TUFFDesign.cardColor)
+                } else {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(TUFFDesign.cardColor.opacity(0.75))
+                }
+            }
+            .overlay {
+                shape.stroke(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                             lineWidth: 1)
+                    .allowsHitTesting(false)
             }
     }
 }

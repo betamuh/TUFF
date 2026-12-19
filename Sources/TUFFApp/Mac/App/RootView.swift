@@ -85,16 +85,6 @@ struct RootView: View {
             }
         }
         #endif
-        #if DEBUG
-        // Debug builds only: `TUFF_DEBUG_PROMPT` sends one prompt after launch,
-        // for exercising streaming without driving the UI.
-        .task {
-            guard let prompt = ProcessInfo.processInfo.environment["TUFF_DEBUG_PROMPT"] else { return }
-            try? await Task.sleep(for: .seconds(2))
-            model.promptText = prompt
-            model.submit()
-        }
-        #endif
         .focusedSceneValue(
             \.appNavigationAction,
             AppNavigationAction(
@@ -165,13 +155,8 @@ struct RootView: View {
         // Now and then, once the app has been opened a few times, ask for a
         // star; only while the chat sits idle.
         .task {
-            #if DEBUG
-            let forced = ProcessInfo.processInfo.environment["TUFF_DEBUG_STAR_PROMPT"] == "1"
-            #else
-            let forced = false
-            #endif
-            guard StarPrompt.registerLaunch() || forced else { return }
-            try? await Task.sleep(for: .seconds(forced ? 3 : 25))
+            guard StarPrompt.registerLaunch() else { return }
+            try? await Task.sleep(for: .seconds(25))
             guard navigation.destination == .chat, !model.isRunning,
                   !model.loadState.isLoading, TUFFNoticeCenter.shared.current == nil else { return }
             TUFFNoticeCenter.shared.show(StarPrompt.notice())
@@ -439,7 +424,7 @@ struct RootView: View {
         isOpen(conversation) || model.canSelectConversation(conversation)
     }
 
-    private static let chatListSpace = "TUFFChatList"
+    private nonisolated static let chatListSpace = "TUFFChatList"
 
     private func toggleSidebar() {
         sidebarIsHidden.toggle()
@@ -866,7 +851,7 @@ private struct ChatWorkspaceView: View {
                 minWidth: AppWindowLayout.detailMinimumWidth,
                 maxWidth: .infinity,
                 maxHeight: .infinity)
-            .safeAreaInset(edge: .top, spacing: 0) {
+            .overlay(alignment: .top) {
                 StatusHUDView(model: model)
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -892,6 +877,7 @@ private struct ChatWorkspaceView: View {
         Group {
             if model.requiresModelInstallation {
                 ModelInstallView(model: model)
+                    .padding(.top, StatusHUDView.topClearance)
             } else {
                 conversationView
             }
@@ -906,12 +892,25 @@ private struct ChatWorkspaceView: View {
                     // While the sidebar slides, held at the width it had so
                     // the text re-wraps once at the end, not on every frame.
                     OutputPaneView(model: model, bottomInset: conversationChromeHeight)
+                        // The transcript passes under the floating strip and
+                        // fades out behind it, so nothing shows above the
+                        // strip or beside the traffic lights.
+                        .mask(alignment: .top) {
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: StatusHUDView.top(collapsed: sidebarIsHidden) + 6)
+                                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: StatusHUDView.stripHeight * 0.6)
+                                Color.black
+                            }
+                            .animation(TUFFMotion.sidebar, value: sidebarIsHidden)
+                        }
                         .frame(width: frozenTranscriptWidth, alignment: .leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .clipped()
                         .transition(.opacity)
                 } else if conversationChromeHeight > 0 {
                     OutputPaneView(model: model)
+                        .padding(.top, StatusHUDView.topClearance)
                         .frame(height: max(0, geometry.size.height - conversationChromeHeight))
                         .frame(maxHeight: .infinity, alignment: .top)
                         .transition(.opacity)
@@ -1250,7 +1249,7 @@ struct SidebarToggleButton: View {
                 .appFont(.body.weight(.medium))
                 .foregroundStyle(isHovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(width: size, height: size)
-                .tuffChrome(Circle())
+                .floatingChatHeader(Circle())
                 .contentShape(Circle())
                 .scaleEffect(isHovered ? 1.05 : 1)
         }

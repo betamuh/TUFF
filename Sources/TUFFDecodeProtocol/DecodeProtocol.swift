@@ -59,16 +59,23 @@ public struct DecodeLoadRequest: Codable, Sendable {
     public var runtimeOptions: DecodeRuntimeOptions
     public var forceLogitsHead: Bool
     public var requestID: UUID
+    /// True asks the service for `loadProgress` events before the terminal
+    /// `ready` or `failed`. Absent from older clients, which would reject an
+    /// event kind they don't know, so the service only sends them on request.
+    /// An older service ignores the field and sends no progress.
+    public var reportsLoadProgress: Bool?
 
     public init(modelPath: String, maxContextTokens: Int,
                 runtimeOptions: DecodeRuntimeOptions = DecodeRuntimeOptions(),
                 forceLogitsHead: Bool = false,
-                requestID: UUID = UUID()) {
+                requestID: UUID = UUID(),
+                reportsLoadProgress: Bool? = nil) {
         self.modelPath = modelPath
         self.maxContextTokens = maxContextTokens
         self.runtimeOptions = runtimeOptions
         self.forceLogitsHead = forceLogitsHead
         self.requestID = requestID
+        self.reportsLoadProgress = reportsLoadProgress
     }
 }
 
@@ -138,8 +145,6 @@ public enum DecodeModelReasoningEffort: String, Codable, Sendable, Equatable {
     case high
 }
 
-public typealias DecodeGPTOSSReasoningEffort = DecodeModelReasoningEffort
-
 public struct DecodeGenerationRequest: Codable, Sendable {
     public var prompt: String
     /// Prior turns, oldest first. Decoded as empty when absent, so an older
@@ -177,6 +182,10 @@ public struct DecodeGenerationRequest: Codable, Sendable {
     public var conversationKey: String?
     public var preservesFullHistory: Bool
     public var ignoreEOS: Bool
+    /// False turns off automatic speculation for this request: plain decode,
+    /// no multi-token prediction or prompt lookup. Absent means on, as in
+    /// every request before it existed.
+    public var automaticSpeculation: Bool?
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -212,6 +221,7 @@ public struct DecodeGenerationRequest: Codable, Sendable {
         conversationKey = try container.decodeIfPresent(String.self, forKey: .conversationKey)
         preservesFullHistory = try container.decodeIfPresent(Bool.self, forKey: .preservesFullHistory) ?? false
         ignoreEOS = try container.decodeIfPresent(Bool.self, forKey: .ignoreEOS) ?? false
+        automaticSpeculation = try container.decodeIfPresent(Bool.self, forKey: .automaticSpeculation)
     }
 
     public init(prompt: String, systemPrompt: String? = nil,
@@ -273,6 +283,9 @@ public enum DecodeServiceCommand: Codable, Sendable {
 public enum DecodeServiceEventKind: String, Codable, Sendable {
     case hello
     case loading
+    /// A phase of a model load, named by `loadPhase`. Sent only to clients
+    /// that set `reportsLoadProgress` on the load request.
+    case loadProgress
     case ready
     case prefill
     case snapshot
@@ -372,13 +385,24 @@ public struct DecodeServiceEvent: Codable, Sendable {
     /// Calls the model made, on a finished event. Parsed and validated
     /// against the declared tool names; nothing has run.
     public var toolCalls: [InferenceToolCall]?
+    /// True on a snapshot once the model opens a tool call, so the UI can show
+    /// tool activity immediately instead of freezing while arguments stream.
+    public var preparingToolCall: Bool?
     /// A machine-readable failure, so the app can tell a malformed tool call
     /// from other errors.
     public var errorKind: String?
     public var cachedPromptTokens: Int?
+    /// Speculation counts for the reply; absent from older services.
+    public var draftedTokens: Int?
+    public var acceptedDraftTokens: Int?
+    public var speculationPaused: Bool?
     public var conversationCacheSource: String?
     public var retainedConversations: Int?
     public var retainedConversationBytes: Int?
+    /// The load phase on a `loadProgress` event, as a `ServingLoadPhase` raw
+    /// value. A string so a phase this client doesn't know is skipped rather
+    /// than failing the whole frame.
+    public var loadPhase: String?
 
     public init(kind: DecodeServiceEventKind, generationID: UUID,
                 sequence: UInt64 = 0, textDelta: String = "",

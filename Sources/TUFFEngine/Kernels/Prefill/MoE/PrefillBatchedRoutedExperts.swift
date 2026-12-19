@@ -22,6 +22,11 @@ final class PrefillBatchedRoutedExperts {
     private let gatherPSO: MTLComputePipelineState
     private let scatterPSO: MTLComputePipelineState
     private let activationPSO: MTLComputePipelineState
+    /// Keeps the projections on the MPP reference tiles, for parity tests.
+    var referenceTiles = false
+    /// Dispatches of the 8-row projection tile, which serves experts with at
+    /// most 8 rows. Tests read it.
+    var rows8TileDispatches: Int { qmm.rows8TileDispatches }
 
     struct Scratch {
         let rows: MTLBuffer
@@ -29,15 +34,11 @@ final class PrefillBatchedRoutedExperts {
         let up: MTLBuffer
         let act: MTLBuffer
         let down: MTLBuffer
-
-        static func bytes(d: Int, f: Int) -> Int {
-            PrefillBatchedRoutedExperts.maxRows * (2 * d + 3 * f) * MemoryLayout<Float16>.stride
-        }
     }
 
     /// Nil where the MPP path is unavailable; the per-pair kernels serve then.
-    init?(context: MetalContext, groupSize: Int, siluActivation: Bool) {
-        guard let qmm = MPPPrefillAffineQMM(context: context, bits: 4, groupSize: groupSize),
+    init?(context: MetalContext, bits: Int = 4, groupSize: Int, siluActivation: Bool) {
+        guard let qmm = MPPPrefillAffineQMM(context: context, bits: bits, groupSize: groupSize),
               let gather = try? context.pipeline("prefill_moe_gather_pair_rows"),
               let scatter = try? context.pipeline("prefill_moe_scatter_pair_rows"),
               let activation = try? context.pipeline(
@@ -118,6 +119,13 @@ final class PrefillBatchedRoutedExperts {
             precondition(Int(group.pairStart) == batchPairStart + batchRows,
                          "tile groups must be contiguous in sorted-pair order")
             var remaining = Int(group.pairCount)
+            // Flush before any expert that does not fit in the current
+            // microbatch (including oversized experts > maxRows), so every
+            // expert's segmentation is independent of neighboring groups and
+            // residency ordering.
+            if batchRows > 0 && batchRows + remaining > Self.maxRows {
+                try flush()
+            }
             while remaining > 0 {
                 if batchRows == Self.maxRows { try flush() }
                 let take = min(remaining, Self.maxRows - batchRows)
@@ -141,6 +149,7 @@ final class PrefillBatchedRoutedExperts {
                                   routePartials: MTLBuffer,
                                   scratch: Scratch,
                                   d: Int, f: Int, topK: Int) throws {
+        SharedComputeEncoding.close(commandBuffer)
         guard let encoder = commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent) else {
             throw PrefillGroupedRoutedMoEError.allocationFailed("routed batched encoder")
         }
@@ -165,20 +174,23 @@ final class PrefillBatchedRoutedExperts {
                      x: MTLBuffer, xStride: Int, y: MTLBuffer, yStride: Int,
                      n: Int, k: Int) throws {
             let base = Int(segment.view.offset)
+            let wOff = base + Int(w)
+            let sOff = base + Int(s)
+            let bOff = base + Int(b)
             let xOffset = segment.rowStart * xStride * half
             let yOffset = segment.rowStart * yStride * half
-            guard qmm.accepts(scalesOffset: base + Int(s), biasesOffset: base + Int(b),
+            guard qmm.accepts(scalesOffset: sOff, biasesOffset: bOff,
                               xOffset: xOffset, yOffset: yOffset,
                               m: segment.rowCount, n: n, k: k) else {
                 throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding(
                     "batched routed projection refused (n=\(n) k=\(k))")
             }
             qmm.encode(into: encoder,
-                       weights: segment.view.buffer, weightsOffset: base + Int(w),
-                       scales: segment.view.buffer, scalesOffset: base + Int(s),
-                       biases: segment.view.buffer, biasesOffset: base + Int(b),
+                       weights: segment.view.buffer, weightsOffset: wOff,
+                       scales: segment.view.buffer, scalesOffset: sOff,
+                       biases: segment.view.buffer, biasesOffset: bOff,
                        x: x, xOffset: xOffset, y: y, yOffset: yOffset,
-                       m: segment.rowCount, n: n, k: k)
+                       m: segment.rowCount, n: n, k: k, referenceTiles: referenceTiles)
         }
 
         for segment in segments {
