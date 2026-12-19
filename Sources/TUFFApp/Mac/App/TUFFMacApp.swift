@@ -20,6 +20,7 @@ private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
             Self.model?.flushPendingSettings()
             Self.model?.releaseAllAttachments()
             Self.model?.stopSandboxWhenQuitting()
+            Self.model?.shutdownMCPServers()
         }
     }
 
@@ -34,7 +35,27 @@ private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.dockTile.display()
         }
         NSApp.activate()
+        // AppKit often skips applicationShouldTerminateAfterLastWindowClosed
+        // while other windows are retained, so the red button would leave TUFF
+        // running with no window. The Background API server is its own
+        // process and keeps running either way.
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { notification in
+            guard let window = notification.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                let remaining = NSApp.windows.filter { $0 !== window }
+                    .map(MainWindowClosePolicy.WindowTraits.init)
+                guard MainWindowClosePolicy.quitsApp(
+                    closing: .init(window), remaining: remaining) else { return }
+                // After the close finishes, so AppKit isn't mid-close when the
+                // app starts quitting.
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
     }
+
+    private var windowCloseObserver: (any NSObjectProtocol)?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
@@ -51,10 +72,6 @@ struct TUFFMacApp: App {
     private let loadModelRequested: Bool
 
     init() {
-        // Move any models still under the old Application Support directory
-        // before anything resolves a model path or opens a pack.
-        AppSupportMigration.migrateModels(
-            applicationSupport: AppSupportMigration.applicationSupportURL())
         // One serving pool per profile: this window, the foreground server and
         // the optional Background API all attach to the same dedicated host.
         let support = AppSupportMigration.applicationSupportURL()
@@ -117,6 +134,7 @@ struct TUFFMacApp: App {
                 // from disk in init, and loadModelAtLaunchIfEnabled ignores a
                 // model that is missing or already busy.
                 .task {
+                    Task { await model.refreshMCPServers() }
                     model.prepareSandboxAtLaunch()
                     if loadModelRequested {
                         model.loadModel()

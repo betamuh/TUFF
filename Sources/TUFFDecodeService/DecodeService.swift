@@ -106,11 +106,19 @@ final class DecodeService: @unchecked Sendable {
                         }
                     }
                     let options = try Self.appRuntimeOptions(request.runtimeOptions)
+                    let reportsProgress = request.reportsLoadProgress == true
                     try await client.ensureLoaded(
                         modelDirectory: directory,
                         maxContextTokens: request.maxContextTokens,
                         options: options,
-                        forceLogitsHead: request.forceLogitsHead) { _ in }
+                        forceLogitsHead: request.forceLogitsHead) { [self] state in
+                            guard reportsProgress, case .loading(let phase) = state,
+                                  let wire = Self.wireLoadPhase(phase) else { return }
+                            var event = DecodeServiceEvent(
+                                kind: .loadProgress, generationID: request.requestID)
+                            event.loadPhase = wire.rawValue
+                            send(event)
+                        }
                     modelDirectory = directory
                     loadedOptions = request.runtimeOptions
                     let memory = AppMemorySampler().sample()
@@ -352,7 +360,7 @@ final class DecodeService: @unchecked Sendable {
                 path: outside.path)
         }
         let options = try appRuntimeOptions(request.runtimeOptions)
-        return AppGenerationRequest(
+        var generation = AppGenerationRequest(
             modelDirectory: modelDirectory, prompt: request.prompt,
             systemPrompt: request.systemPrompt ?? "",
             assistantPrefix: request.assistantPrefix ?? "",
@@ -398,6 +406,8 @@ final class DecodeService: @unchecked Sendable {
             conversationKey: request.conversationKey,
             preservesFullHistory: request.preservesFullHistory,
             ignoreEOS: request.ignoreEOS)
+        generation.automaticSpeculation = request.automaticSpeculation ?? true
+        return generation
     }
 
     /// A round as the model reads it. Status and summaries stay in the app;
@@ -428,6 +438,20 @@ final class DecodeService: @unchecked Sendable {
         } catch {
             FileHandle.standardError.write(Data("IPC write failed: \(error)\n".utf8))
             lifecycle.abort(.outputFailed)
+        }
+    }
+
+    /// The load phases the client can show. Auto tuning runs in the app, never
+    /// here, so it has no wire name.
+    static func wireLoadPhase(_ phase: AppModelLoadPhase) -> ServingLoadPhase? {
+        switch phase {
+        case .preparingEngine: .preparingEngine
+        case .validatingDirectory: .validatingDirectory
+        case .tokenizer: .tokenizer
+        case .verifyingWeights: .verifyingWeights
+        case .preparingRunner: .preparingRunner
+        case .mappingImageTower: .mappingImageTower
+        case .calibratingAuto: nil
         }
     }
 

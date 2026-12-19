@@ -152,9 +152,6 @@ public struct Manifest: Decodable, Equatable, Sendable {
 public enum ManifestReader {
     public static let defaultMaxBytes: UInt64 = 4 * 1024 * 1024
 
-    /// Recognized flag keys. Anything else in `manifest.flags` is an error.
-    public static let knownFlags: Set<String> = GTurboFormatV1.knownFlags
-
     /// Fixed required entries. Packed-layer filenames come from layout.json and
     /// are cross-validated only after that document is decoded.
     public static let requiredFiles: [String] = [
@@ -352,7 +349,8 @@ public enum ManifestReader {
             }
         }
         let routed = quant.routedExpert
-        guard (routed.weightBits == 4 || (family == .flint && routed.weightBits == 8)),
+        guard (routed.weightBits == 4 || (family == .flint && routed.weightBits == 8)
+               || (family != .flint && [2, 3, 5, 6].contains(routed.weightBits))),
               routed.scheme.lowercased() == "affine",
               routed.scaleType.lowercased() == "bf16",
               routed.biasType.lowercased() == "bf16",
@@ -505,14 +503,6 @@ public enum ManifestReader {
                   indexer?.numHeads ?? 0, e.attentionIndexer.numHeads)
         try check("attentionIndexer.numKVHeads",
                   indexer?.numKVHeads ?? 0, e.attentionIndexer.numKVHeads)
-    }
-
-    /// Decode just enough of `manifest.json` to identify the model family,
-    /// without arch validation. Used by `Model.load` auto-detection.
-    public static func peekFamily(directoryURL: URL,
-                                  maxBytes: UInt64 = defaultMaxBytes) throws -> ModelFamily {
-        try resolveArchitecture(
-            directoryURL: directoryURL, maxBytes: maxBytes).family
     }
 
     /// Resolve the exact architecture variant. A legacy v1.0 manifest without

@@ -83,6 +83,9 @@ struct OutputPaneView: View {
                 }
                 .padding(.horizontal, StatusHUDView.contentInset)
                 .padding(.vertical, 22)
+                // Reserve the first row inside the scrollable content so later
+                // messages slide behind the floating header without clipping.
+                .padding(.top, model.hasOutputTranscript ? StatusHUDView.topClearance : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -134,21 +137,14 @@ struct OutputPaneView: View {
         TranscriptMessageView(
             prompt: turn.prompt,
             response: turn.response,
-            thinking: Self.displayedThinking(turn),
+            segments: TranscriptSegment.finished(
+                rounds: turn.toolRounds, thinking: turn.thinking ?? "", response: turn.response),
             images: turn.images,
             documents: turn.documents,
             modelName: model.modelShortName(forProfileKey: turn.modelID),
             renderer: Self.renderer(scale: fontScale),
             actions: actions(for: turn),
-            toolEntries: ToolActivityEntry.entries(from: turn.toolRounds),
             sources: turn.sources)
-    }
-
-    /// Every round's reasoning, then the answer's, in the order produced.
-    private static func displayedThinking(_ turn: AppChatTurn) -> String {
-        (turn.toolRounds.compactMap(\.thinking) + [turn.thinking ?? ""])
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n\n")
     }
 
     /// Rewind controls, offered only while the chat is idle enough to rewind.
@@ -166,7 +162,11 @@ struct OutputPaneView: View {
         TranscriptMessageView(
             prompt: model.outputPromptText,
             response: model.outputResponsePlainText,
-            thinking: model.outputThinkingText,
+            segments: TranscriptSegment.live(
+                rounds: model.outputToolRounds,
+                thinking: model.outputThinkingText,
+                liveTextIsEmpty: model.outputResponsePlainText.isEmpty,
+                currentActivities: ToolActivityEntry.entries(from: model.outputCurrentToolActivities)),
             images: model.outputImageAttachments,
             documents: model.outputDocumentAttachments,
             modelName: model.selectedModelName,
@@ -176,13 +176,16 @@ struct OutputPaneView: View {
                     ? model.generationTranscriptMailbox : nil,
                 isTerminal: !model.isRunning,
                 // Only until something comes back: once the model is
-                // thinking, the Thinking row says so.
+                // thinking or running tools, the activity box says so.
                 showsPrefillPlaceholder: model.isRunning
                     && model.outputResponsePlainText.isEmpty
                     && model.outputThinkingText.isEmpty
-                    && model.phase != .tools,
-                smoothsText: model.smoothStreaming),
-            toolEntries: ToolActivityEntry.entries(from: model.outputToolActivities),
+                    && model.phase != .tools
+                    && model.outputToolRounds.isEmpty
+                    && model.outputCurrentToolActivities.isEmpty,
+                // Flush any buffered characters immediately when tools start so
+                // the last token before a search never trails behind the box.
+                smoothsText: model.smoothStreaming && model.phase != .tools),
             sources: model.outputSources)
     }
 
@@ -428,7 +431,7 @@ private struct MessagePreview: View {
         TranscriptMessageView(
             prompt: prompt,
             response: response,
-            thinking: thinking,
+            segments: TranscriptSegment.finished(rounds: [], thinking: thinking, response: response),
             images: [],
             documents: [],
             modelName: "Gemma 4 E4B",

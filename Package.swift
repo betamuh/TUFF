@@ -17,7 +17,6 @@ let package = Package(
         .iOS(.v26),
     ],
     products: [
-        .executable(name: "TUFFQualification", targets: ["TUFFQualification"]),
         .executable(name: "TUFFModelPlan", targets: ["TUFFModelPlan"]),
         .executable(name: "TUFFEnginePackage", targets: ["TUFFEnginePackage"]),
         .library(name: "TUFFEngine", targets: ["TUFFEngine"]),
@@ -33,6 +32,9 @@ let package = Package(
         // swift-transformers 1.3.3, patched to load tokenizers faster.
         // See Vendor/swift-transformers/README.md.
         .package(path: "Vendor/swift-transformers"),
+        // The version swift-transformers pins. TUFFEngine reads local
+        // tokenizer files with it directly.
+        .package(url: "https://github.com/ibireme/yyjson.git", exact: "0.12.0"),
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.2"),
         // SwiftMath 1.7.3, patched to find its fonts inside a packaged app.
@@ -40,7 +42,6 @@ let package = Package(
         .package(path: "Vendor/SwiftMath"),
     ],
     targets: [
-        .executableTarget(name: "TUFFQualification", dependencies: ["TUFFAppCore", "TUFFModelMetadata", "TUFFModelCatalog", "TUFFInferenceTypes"], path: "Sources/TUFFQualification"),
         .executableTarget(name: "TUFFModelPlan", dependencies: ["TUFFAppCore", "TUFFModelMetadata", "TUFFModelCatalog"], path: "Sources/TUFFModelPlan"),
         .executableTarget(
             name: "TUFFEnginePackage",
@@ -85,10 +86,15 @@ let package = Package(
                 "TUFFModelMetadata",
                 .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "yyjson", package: "yyjson"),
             ],
             path: "Sources/TUFFEngine",
             exclude: engineFamily == "gpt-oss-mxfp4"
-                ? ["Runtime/Inference/RealForwardRunner.swift"] : [],
+                // The MTP heads extend RealForwardRunner, which GPT-OSS does not use.
+                ? ["Runtime/Inference/RealForwardRunner.swift",
+                   "Runtime/Generation/Speculative/GemmaMTPDrafter.swift",
+                   "Runtime/Generation/Speculative/QwenMTPHead.swift",
+                   "Runtime/Generation/Speculative/Qwen4MTPHead.swift"] : [],
             resources: [
                 .copy("Metal"),
             ],
@@ -99,9 +105,14 @@ let package = Package(
             dependencies: ["TUFFModelCatalog", "TUFFFormat", "TUFFRuntimeDescriptions", "TUFFModelMetadata", "TUFFInferenceTypes"],
             path: "Sources/TUFFRepack/Core"
         ),
+        .target(
+            name: "TUFFRepackCLI",
+            dependencies: ["TUFFRepackCore", "TUFFRuntimeManagement", "TUFFModelCatalog"],
+            path: "Sources/TUFFRepack/CLI"
+        ),
         .executableTarget(
             name: "TUFFRepack",
-            dependencies: ["TUFFRepackCore", "TUFFRuntimeManagement", "TUFFModelCatalog"],
+            dependencies: ["TUFFRepackCLI"],
             path: "Sources/TUFFRepack/Command"
         ),
         .target(
@@ -197,11 +208,6 @@ let package = Package(
             path: "Sources/TUFFServer/Core"
         ),
         .target(
-            name: "TUFFServerEngine",
-            dependencies: ["TUFFServerCore", "TUFFEngine", "TUFFDecodeProtocol", "TUFFRuntimeManagement"],
-            path: "Sources/TUFFServerEngine"
-        ),
-        .target(
             name: "TUFFAppServer",
             dependencies: [
                 "TUFFAppCore",
@@ -242,6 +248,7 @@ let package = Package(
                 "TUFFRuntimeDescriptions",
                 "TUFFRuntimeManagement",
                 "TUFFCLICore",
+                "TUFFRepackCLI",
                 "TUFFServerCore",
             ],
             path: "Sources/TUFFApp/Mac",
@@ -253,6 +260,10 @@ let package = Package(
             name: "TUFFValidationSupport",
             dependencies: ["TUFFEngine"],
             path: "Sources/TUFFValidation/Support"
+        ),
+        .target(
+            name: "TUFFTestSupport",
+            path: "Tests/Support"
         ),
         .testTarget(
             name: "TUFFInferenceTypesTests",
@@ -283,6 +294,7 @@ let package = Package(
         .testTarget(
             name: "TUFFTestsCore",
             dependencies: [
+                "TUFFTestSupport",
                 "TUFFEngine",
                 "TUFFValidationSupport",
                 "TUFFRepackCore",
@@ -299,13 +311,14 @@ let package = Package(
         ),
         .testTarget(
             name: "TUFFRepackTests",
-            dependencies: ["TUFFFormat", "TUFFRepackCore"],
+            dependencies: ["TUFFFormat", "TUFFRepackCore", "TUFFTestSupport"],
             path: "Tests/TUFFRepack/Core",
             resources: [.copy("Fixtures/NewModels")]
         ),
         .testTarget(
             name: "TUFFAppCoreTests",
             dependencies: [
+                "TUFFTestSupport",
                 "TUFFModelCatalog",
                 "TUFFAppCore",
                 "TUFFEngine",
@@ -317,12 +330,13 @@ let package = Package(
         ),
         .testTarget(
             name: "TUFFDecodeServiceTests",
-            dependencies: ["TUFFDecodeServiceCore", "TUFFAppCore", "TUFFDecodeProtocol", "TUFFEngineAdapter"],
+            dependencies: ["TUFFDecodeServiceCore", "TUFFAppCore", "TUFFDecodeProtocol", "TUFFEngineAdapter", "TUFFTestSupport"],
             path: "Tests/TUFFDecodeService"
         ),
         .testTarget(
             name: "TUFFMacPresentationTests",
             dependencies: [
+                "TUFFTestSupport",
                 "TUFFModelCatalog",
                 "TUFFAppCore",
                 "TUFFAppServer",
@@ -336,8 +350,8 @@ let package = Package(
         .testTarget(
             name: "TUFFServerTests",
             dependencies: [
+                "TUFFTestSupport",
                 "TUFFServerCore",
-                "TUFFServerEngine",
                 "TUFFEngine",
                 .product(name: "NIOEmbedded", package: "swift-nio"),
             ],
@@ -347,6 +361,7 @@ let package = Package(
         .testTarget(
             name: "TUFFAppServerTests",
             dependencies: [
+                "TUFFTestSupport",
                 "TUFFAppServer",
                 "TUFFAppCore",
                 "TUFFDecodeProtocol",

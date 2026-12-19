@@ -4,7 +4,9 @@ import Foundation
 import Synchronization
 import Testing
 import TUFFInferenceTypes
+import TUFFModelCatalog
 @testable import TUFFAppCore
+import TUFFTestSupport
 
 @Suite struct AppWorkspaceTests {
     private func fixture() throws -> (URL, URL) {
@@ -131,6 +133,30 @@ import TUFFInferenceTypes
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".git/config").path))
     }
 
+    /// `editBase` runs the write check but only reads, so this never touches
+    /// the real folder even when the check is broken.
+    @Test func supportFolderIsRefusedInAnyLetterCase() throws {
+        let support = TUFFApplicationDirectories.applicationSupportURL().standardizedFileURL.path
+        let file = String(support.dropFirst()) + "/TUFF/mcp.json"
+        let files = AppWorkspaceFiles(root: "/")
+        for path in [file, file.lowercased(), file.uppercased(),
+                     file.replacingOccurrences(of: "s", with: "\u{17F}")] {
+            let error = #expect(throws: AppWorkspaceFiles.Failure.self) { try files.editBase(path) }
+            #expect(error?.description == "TUFF's own files cannot be changed from a chat.")
+        }
+    }
+
+    @Test func supportFolderMatchIgnoresUnicodeFormButNotOtherFolders() {
+        let composed = "/Users/Jos\u{E9}/Library/Application Support"
+        let decomposed = "/users/JOSE\u{301}/library/application support"
+        #expect(AppWorkspaceFiles.isInside(decomposed + "/tuff/mcp.json", folder: composed))
+        #expect(AppWorkspaceFiles.isInside(composed + "/TUFF/mcp.json", folder: decomposed))
+        #expect(AppWorkspaceFiles.isInside(decomposed, folder: composed))
+        #expect(AppWorkspaceFiles.isInside(composed + "/\u{301}x", folder: composed))
+        #expect(!AppWorkspaceFiles.isInside(composed + " Files/x", folder: composed))
+        #expect(!AppWorkspaceFiles.isInside("/Users/Jose/Library/Application Support/x", folder: composed))
+    }
+
     @Test func fileCapabilitiesAreIndependent() throws {
         let write = AppToolCall(id: "w", name: "write_file", arguments: .object([
             "path": .string("x"), "content": .string("content")]))
@@ -141,7 +167,9 @@ import TUFFInferenceTypes
         _ = try AppToolCatalog.validate(run, capabilities: .init(files: true, command: true))
     }
 
-    @Test func readOnlyCommandsCannotWriteAndHardlinksAreRefused() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func readOnlyCommandsCannotWriteAndHardlinksAreRefused() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let runner = AppWorkspaceCommand(root: root.path, allowWrite: false, allowNetwork: false)
@@ -164,7 +192,9 @@ import TUFFInferenceTypes
         }
     }
 
-    @Test func commandsCannotCreateHardLinksToOutsideFiles() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func commandsCannotCreateHardLinksToOutsideFiles() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         try "outside-secret".write(to: base.appendingPathComponent("outside"), atomically: true, encoding: .utf8)
@@ -176,7 +206,9 @@ import TUFFInferenceTypes
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("x").path))
     }
 
-    @Test func commandsCannotReadOtherProcessEnvironments() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func commandsCannotReadOtherProcessEnvironments() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let secret = "tuff-env-secret-\(UUID().uuidString)"
@@ -193,7 +225,9 @@ import TUFFInferenceTypes
         #expect(!output.contains(secret), "another process's environment was readable: \(output)")
     }
 
-    @Test func commandNetworkRequiresOptInAndNeverReachesThisMac() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func commandNetworkRequiresOptInAndNeverReachesThisMac() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         // A listener on all interfaces counts connections. Nothing outside this
@@ -296,7 +330,9 @@ import TUFFInferenceTypes
         #expect(acceptedConnections.withLock { $0 } == 0)
     }
 
-    @Test func developerToolsWorkInsideWorkspace() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func developerToolsWorkInsideWorkspace() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1",
               FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3") else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
@@ -314,7 +350,9 @@ import TUFFInferenceTypes
         #expect(output.contains("Exit status 0"))
     }
 
-    @Test func commandsCannotWriteGitDirectories() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func commandsCannotWriteGitDirectories() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".git/hooks"), withIntermediateDirectories: true)
@@ -369,7 +407,7 @@ import TUFFInferenceTypes
         return try compileC(source, name: "escape-probe", in: root)
     }
 
-    @Test(arguments: ["setsid", "setpgroup"])
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")), arguments: ["setsid", "setpgroup"])
     func spawnFlagEscapesAreKilledWhenTheCommandEnds(flag: String) async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
@@ -382,7 +420,9 @@ import TUFFInferenceTypes
                 "a process that escaped the group outlived the command")
     }
 
-    @Test func spawnFlagEscapesAreKilledOnTimeoutAndCancel() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func spawnFlagEscapesAreKilledOnTimeoutAndCancel() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let probe = try escapeProbe(in: root)
@@ -404,7 +444,9 @@ import TUFFInferenceTypes
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("escaped").path))
     }
 
-    @Test func cancellationEndsDescendants() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func cancellationEndsDescendants() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let runner = AppWorkspaceCommand(root: root.path, allowWrite: true, allowNetwork: false, timeout: 5)
@@ -416,7 +458,9 @@ import TUFFInferenceTypes
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("escaped").path))
     }
 
-    @Test func sandboxedCommandAndTimeout() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func sandboxedCommandAndTimeout() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         try "fixture".write(to: base.appendingPathComponent("outside"), atomically: true, encoding: .utf8)
@@ -432,7 +476,9 @@ import TUFFInferenceTypes
         #expect(try String(contentsOf: root.appendingPathComponent("file"), encoding: .utf8).contains("inside"))
     }
 
-    @Test func commandExitStatusAndCapturedOutputReachToolActivity() async throws {
+    @Test(.enabled(if: laneSwitch("TUFF_COMMAND_SANDBOX_TEST")))
+
+    func commandExitStatusAndCapturedOutputReachToolActivity() async throws {
         guard ProcessInfo.processInfo.environment["TUFF_COMMAND_SANDBOX_TEST"] == "1" else { return }
         let (base, root) = try fixture(); defer { try? FileManager.default.removeItem(at: base) }
         let runner = AppWorkspaceCommand(root: root.path, allowWrite: false, allowNetwork: false)

@@ -149,81 +149,11 @@ public func run(args: Args,
             return errored(stderr, "no Metal device", 1)
         }
 
-        var effectiveArgs = args
-        if args.prefillChunkTokensAuto, args.prefillPolicy != .off {
-            let promptTokens = try estimatedPromptTokens(
-                input: input, tokenizer: tokenizer, device: device,
-                family: modelFamily,
-                modelVariant: architecture.variant,
-                reasoning: effectiveThinking,
-                reasoningEffort: args.reasoningEffort,
-                currentDate: currentDate)
-            effectiveArgs.prefillChunkTokens =
-                PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptTokens,
-                                                     cap: args.prefillChunkMax)
-            if !args.quiet {
-                let line = "[prefill chunk auto: "
-                    + "\(effectiveArgs.prefillChunkTokens) tokens for a "
-                    + "\(promptTokens)-token prompt]\n"
-                stderr.write(Data(line.utf8))
-            }
-        }
-        let args = effectiveArgs
-        let runtime = try args.resolvedRuntimeConfiguration(
-            forceLogitsHead: !makeConfig(maxNewTokens: args.maxNew).isPureGreedy,
-            imagePrompt: input.hasImages,
-            chunkedPrefillNeedsSlotFloor: modelFamily != .gptOss)
-
-        if !args.quiet {
-            let memory = TUFFModelCatalog.all.first {
-                $0.architecture.id.rawValue == architecture.variant.rawValue
-            }.map {
-                InferenceMemoryPlan(descriptor: $0, config: architecture,
-                    contextTokens: args.maxContext, expertCacheSlots: runtime.expertCacheSlots,
-                    prefillChunkTokens: runtime.prefillChunkTokens)
-            }
-            let settings: [String: String] = [
-                "context": String(args.maxContext),
-                "expert_cache_slots": String(runtime.expertCacheSlots),
-                "expert_cache_policy": runtime.expertCachePolicy.rawValue,
-                "expert_lookahead": ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] == "off" ? "off" : "auto",
-                "small_block_prefill": SmallBlockPrefillPolicy.resolvedSetting(
-                    environment: ProcessInfo.processInfo.environment,
-                    variant: architecture.variant),
-                "shared_expert_overlap": SharedExpertOverlapPolicy.resolvedSetting(
-                    environment: ProcessInfo.processInfo.environment,
-                    variant: architecture.variant),
-                "prefill": runtime.prefillPolicy.rawValue,
-                "prefill_chunk_tokens": String(runtime.prefillChunkTokens),
-                "prefill_attention_path": runtime.prefillAttentionPath.rawValue,
-                "head_path": runtime.headPath.rawValue,
-                "model_integrity": "full-sha256",
-                "rdadvise": runtime.rdadvisePolicy.rawValue,
-                "temperature": String(args.temperature), "top_k": args.topK.map(String.init) ?? "off",
-                "thinking": String(describing: effectiveThinking),
-                "reasoning_effort": String(describing: args.reasoningEffort),
-                "repetition_penalty": String(args.repetitionPenalty),
-                "max_new_tokens": String(args.maxNew),
-                "top_p": args.topP.map { String($0) } ?? "off", "seed": args.seed.map(String.init) ?? "random",
-                "cache_tracking_metadata_reserve_bytes": memory.map { String($0.cacheTrackingMetadataReserveBytes) } ?? "unavailable",
-                "catalog_runtime_allowance_bytes": memory.map { String($0.estimatedWorkingSetBytes) } ?? "unavailable"
-            ]
-            let json = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
-            stderr.write(Data("[resolved inference settings] ".utf8))
-            stderr.write(json)
-            stderr.write(Data("\n".utf8))
-        }
-
-        if !args.quiet,
-           let notice = prefillCoercionNotice(
-            hasImages: input.hasImages, config: runtime.prefillConfig) {
-            stderr.write(Data((notice + "\n").utf8))
-        }
-
         // An image prompt that cannot fit is decided by geometry, so decide it
         // before spending a model load and a GPU encode on it. The plan reads
         // metadata only, and the same plan is reused at encode time so each
         // image is opened and parsed once.
+        var promptTokens = promptIds.count
         var imagePlans: [UUID: VisionImagePlan] = [:]
         if let multimodalMessages {
             // Dictionary order depends on a per-process hash seed, so planning
@@ -257,6 +187,7 @@ public func run(args: Args,
                     }
                 }
             }
+            promptTokens = projected
             guard projected < args.maxContext else {
                 return errored(
                     stderr,
@@ -264,6 +195,97 @@ public func run(args: Args,
                         + "which fills the \(args.maxContext)-token context; raise --max-context",
                     2)
             }
+        }
+
+        var effectiveArgs = args
+        var candidateID: String?
+        var workloadKey: String?
+        if let plannedKey = args.plannedWorkloadKey {
+            let key = AppAutoPerformanceRecords.workloadKey(
+                promptTokens: promptTokens, reusedPrefix: false, imageInput: input.hasImages,
+                sampled: args.temperature > 0)
+            workloadKey = key
+            if key != plannedKey {
+                guard let summary = AppAutomaticMemoryPlanner.layoutSummary(at: modelURL),
+                      let catalog = TUFFModelCatalog.model(manifestModelID: summary.modelID)
+                        ?? TUFFModelCatalog.all.first(where: { $0.architecture.id.rawValue == summary.architectureID }),
+                      let plan = AppAutomaticMemoryPlanner.plan(
+                        for: AppModelInstallDescriptor(catalog: catalog), on: .current(), profile: .speed,
+                        layoutSummary: summary, workloadKey: key, modelDirectory: modelURL,
+                        contextTokens: args.maxContext,
+                        engineIdentity: args.plannedEngineIdentity, imageInput: input.hasImages) else {
+                    return errored(stderr, "no safe automatic allocation at this context; lower --max-context", 1)
+                }
+                effectiveArgs.expertCacheSlots = plan.expertCacheSlots
+                effectiveArgs.prefillPolicy = plan.expertCacheSlots >= 16 ? .chunked : .off
+                effectiveArgs.prefillChunkTokens = plan.prefillChunkTokens
+                effectiveArgs.denseResidencyPolicy = plan.denseResidencyPolicy
+                candidateID = plan.candidateID
+            }
+        } else if args.prefillChunkTokensAuto, args.prefillPolicy != .off {
+            effectiveArgs.prefillChunkTokens =
+                PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptTokens,
+                                                     cap: args.prefillChunkMax)
+            if !args.quiet {
+                let line = "[prefill chunk auto: "
+                    + "\(effectiveArgs.prefillChunkTokens) tokens for a "
+                    + "\(promptTokens)-token prompt]\n"
+                stderr.write(Data(line.utf8))
+            }
+        }
+        let args = effectiveArgs
+        let runtime = try args.resolvedRuntimeConfiguration(
+            forceLogitsHead: !makeConfig(maxNewTokens: args.maxNew).isPureGreedy,
+            imagePrompt: input.hasImages,
+            chunkedPrefillNeedsSlotFloor: modelFamily != .gptOss)
+
+        if !args.quiet {
+            let memory = TUFFModelCatalog.all.first {
+                $0.architecture.id.rawValue == architecture.variant.rawValue
+            }.map {
+                InferenceMemoryPlan(descriptor: $0, config: architecture,
+                    contextTokens: args.maxContext, expertCacheSlots: runtime.expertCacheSlots,
+                    prefillChunkTokens: runtime.prefillChunkTokens)
+            }
+            let settings: [String: String] = [
+                "context": String(args.maxContext),
+                "expert_cache_slots": String(runtime.expertCacheSlots),
+                "expert_cache_policy": runtime.expertCachePolicy.rawValue,
+                "expert_lookahead": {
+                    switch ProcessInfo.processInfo.environment["TUFF_EXPERT_LOOKAHEAD"] {
+                    case "off": return "off"
+                    case "staged": return "staged"
+                    default: return "auto"
+                    }
+                }(),
+                "shared_expert_overlap": SharedExpertOverlapPolicy.resolvedSetting(
+                    environment: ProcessInfo.processInfo.environment,
+                    variant: architecture.variant),
+                "prefill": runtime.prefillPolicy.rawValue,
+                "prefill_chunk_tokens": String(runtime.prefillChunkTokens),
+                "prefill_attention_path": runtime.prefillAttentionPath.rawValue,
+                "head_path": runtime.headPath.rawValue,
+                "model_integrity": "full-sha256",
+                "rdadvise": runtime.rdadvisePolicy.rawValue,
+                "temperature": String(args.temperature), "top_k": args.topK.map(String.init) ?? "off",
+                "thinking": String(describing: effectiveThinking),
+                "reasoning_effort": String(describing: args.reasoningEffort),
+                "repetition_penalty": String(args.repetitionPenalty),
+                "max_new_tokens": String(args.maxNew),
+                "top_p": args.topP.map { String($0) } ?? "off", "seed": args.seed.map(String.init) ?? "random",
+                "cache_tracking_metadata_reserve_bytes": memory.map { String($0.cacheTrackingMetadataReserveBytes) } ?? "unavailable",
+                "catalog_runtime_allowance_bytes": memory.map { String($0.estimatedWorkingSetBytes) } ?? "unavailable"
+            ]
+            let json = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
+            stderr.write(Data("[resolved inference settings] ".utf8))
+            stderr.write(json)
+            stderr.write(Data("\n".utf8))
+        }
+
+        if !args.quiet,
+           let notice = prefillCoercionNotice(
+            hasImages: input.hasImages, config: runtime.prefillConfig) {
+            stderr.write(Data((notice + "\n").utf8))
         }
 
         let densePolicy: DenseResidencyPolicy
@@ -284,6 +306,8 @@ public func run(args: Args,
             expertCachePolicy: runtime.modelExpertCachePolicy,
             integrityPolicy: .fullSha256)
         let weightsLoaded = ContinuousClock.now
+        let residentWarmup = model.startResidentWarmup()
+        defer { residentWarmup?.cancel() }
         if !args.quiet {
             let estimate = AppAutomaticMemoryPlanner.estimatedAllocation(directory: modelURL,
                 context: args.maxContext, options: AppRuntimeOptions(
@@ -310,8 +334,6 @@ public func run(args: Args,
             context: context,
             maxContext: args.maxContext,
             runtimeConfiguration: runtime)
-        let residentWarmup = model.startResidentWarmup()
-        defer { residentWarmup?.cancel() }
         if ProcessInfo.processInfo.environment["TUFF_PHASES"] == "1" {
             let seconds = { (from: ContinuousClock.Instant, to: ContinuousClock.Instant) -> String in
                 let d = from.duration(to: to)
@@ -322,10 +344,6 @@ public func run(args: Args,
                 + "weights \(seconds(tokenizerLoaded, weightsLoaded))s, "
                 + "runner \(seconds(weightsLoaded, runnerReady))s, "
                 + "total \(seconds(loadStarted, runnerReady))s\n").utf8))
-        }
-        if ProcessInfo.processInfo.environment["TUFF_KERNEL_BENCH"] == "1" {
-            stderr.write(Data(try runner.benchmarkDecodeKernels().utf8))
-            return RunResult(exitCode: 0)
         }
         let scratch = try RawCompletionScratch(context: context,
                                                vocab: model.config.vocabSize,
@@ -504,17 +522,24 @@ public func run(args: Args,
                     + "\(lookahead.readsIssued) prefetch batches"
                     + (lookahead.enabled ? "" : ", turned off") + "\n"
             }
+            if let staged = runner.expertLookaheadStaged, staged.reads > 0 {
+                lines += "  staged expert reads: \(staged.reads), adopted \(staged.adopted)"
+                    + String(format: " (%.1f%%)\n", Double(staged.adopted) / Double(staged.reads) * 100)
+            }
             let pipelines = context.pipelineStatistics
             lines += "  pipelines created: \(pipelines.count) in "
                 + String(format: "%.0f", pipelines.seconds * 1000) + " ms\n"
             stderr.write(Data(lines.utf8))
         }
-        if let path = args.runReportPath,
-           let data = try? JSONEncoder().encode(CLIRunReport(
-            prefillTokens: stats.prefillTokens, newTokens: stats.newTokens,
-            prefillSeconds: stats.prefillSeconds, decodeSeconds: stats.decodeSeconds)) {
+        if let path = args.runReportPath {
+            var report = CLIRunReport(
+                prefillTokens: stats.prefillTokens, newTokens: stats.newTokens,
+                prefillSeconds: stats.prefillSeconds, decodeSeconds: stats.decodeSeconds)
+            report.candidateID = candidateID
+            report.imageInput = input.hasImages
+            report.workloadKey = workloadKey
             // Best effort: a missing report only means the run isn't learned from.
-            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try? JSONEncoder().encode(report).write(to: URL(fileURLWithPath: path), options: .atomic)
         }
         if !args.quiet {
             let tokensPerSecond = stats.decodeSeconds > 0
@@ -608,61 +633,6 @@ func orderedImageIDs(messages: [MultimodalMessage],
 /// `RUNTIME_CONTROLS.md` says `--prefill off` disables that path. A flag that is
 /// ignored without a word is worse than one that is refused, so the CLI says it
 /// before the model loads.
-
-/// A prompt-length estimate good enough to choose a chunk size.
-///
-/// Deliberately cheap: it tokenises text and reads image geometry, and never
-/// loads the model. Being a little low only costs one extra chunk.
-func estimatedPromptTokens(
-    input: PromptInput,
-    tokenizer: GFTokenizer,
-    device: MTLDevice,
-    family: ModelFamily = .gemma4,
-    modelVariant: ModelVariant? = nil,
-    reasoning: ChatReasoning = .off,
-    reasoningEffort: GPTOSSReasoningEffort? = nil,
-    currentDate: String? = nil
-) throws -> Int {
-    switch input {
-    case .raw(let text):
-        return tokenizer.encode(text, addBOS: true).count
-    case .messages(let messages):
-        if family == .gptOss {
-            return try tokenizer.encodeHarmonyChat(
-                messages: messages,
-                reasoningEffort: reasoningEffort ?? .medium,
-                currentDate: currentDate ?? HarmonyPromptRenderer.calendarDate()).count
-        }
-        return tokenizer.encode(
-            try tokenizer.applyChatTemplate(
-                messages,
-                modelVariant: modelVariant,
-                reasoning: reasoning),
-            addBOS: false).count
-    case .multimodal(let messages, let images):
-        var total = 0
-        for message in messages {
-            for part in message.content {
-                if case .text(let text) = part {
-                    total += tokenizer.encode(text, addBOS: false).count
-                }
-            }
-        }
-        let preprocessor = Gemma4ImagePreprocessor(
-            device: device,
-            config: VisionConfig(family: family, modelVariant: modelVariant))
-        for url in images.values {
-            // Not `try?`: an image that cannot be planned would count as zero
-            // soft tokens, so `auto` would size the chunk for the text alone and
-            // put the multimodal prompt back on the many-chunk path this flag
-            // exists to avoid. An unplannable image fails the run anyway, and
-            // failing here says why, before the load.
-            total += try preprocessor.plan(fileURL: url).geometry.softTokenCount
-            total += VisionImageTokenBudget.markerTokensPerImage
-        }
-        return total
-    }
-}
 
 func encodeTextChat(
     messages: [GFTokenizer.Message],

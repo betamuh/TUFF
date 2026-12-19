@@ -439,6 +439,9 @@ actor RealInferenceSession {
                 integrityPolicy: key.options.modelVerification.runtimeValue)
             try Task.checkCancellation()
 
+            // Map resident pages while the runner and tokenizer finish loading.
+            let warmup = loadedModel.startResidentWarmup()
+            defer { if !loadSucceeded { warmup?.cancel() } }
             onState(.loading(.preparingRunner))
             let loadedRunner = try ModelForwardRunner(
                 model: loadedModel,
@@ -507,7 +510,7 @@ actor RealInferenceSession {
             context.logLoadStatistics(key.directory.lastPathComponent)
             onState(.ready(modelDirectory: key.directory,
                            loadSeconds: Date().timeIntervalSince(start)))
-            residentWarmup = loadedModel.startResidentWarmup()
+            residentWarmup = warmup
         } catch is CancellationError {
             throw CancellationError()
         } catch let appError as AppInferenceError {
@@ -537,6 +540,14 @@ actor RealInferenceSession {
                          repetitionPenalty: request.repetitionPenalty,
                          seed: request.seed,
                          ignoreEOS: request.ignoreEOS ? true : nil)
+    }
+
+    /// The config a request decodes with. "Faster replies" off sends plain
+    /// decode: no multi-token prediction and no prompt lookup. A config that
+    /// already names a speculative mode keeps it.
+    static func decodeConfig(_ config: GenerationConfig,
+                             for request: AppGenerationRequest) -> GenerationConfig {
+        request.automaticSpeculation ? config.withAutomaticSpeculation() : config
     }
 
     static func effectiveMaxNewTokens(requested: Int,
@@ -1068,7 +1079,7 @@ actor RealInferenceSession {
             let producer: any LogitProducer = sharedForwardLease.map {
                 LeasedModelRunner(runner: runner, lease: $0)
             } ?? runner
-            let speculativeConfig = config.withAutomaticSpeculation()
+            let speculativeConfig = Self.decodeConfig(config, for: request)
             let result = try await runRawCompletion(
                 producer: producer, tokenizer: tokenizer, promptIds: promptIds,
                 multimodalInput: multimodalInput,
@@ -1099,6 +1110,11 @@ actor RealInferenceSession {
                                 tokenID: tokenID, delta: delta),
                             index,
                             progress.elapsedDecodeSeconds)
+                        if !request.ignoreEOS, !progress.reportedPreparingToolCall,
+                           assistantDecoder.isInToolCall {
+                            progress.reportedPreparingToolCall = true
+                            continuation.yield(.preparingToolCall)
+                        }
                     } catch {
                         progress.assistantDecodeError = error
                     }
@@ -1165,6 +1181,11 @@ actor RealInferenceSession {
                                     domain: conversationDomain, conversationKey: key)
             }
             progress.cachedPromptTokens = result.cachedPromptTokens
+            if result.speculative.rounds > 0 || result.speculative.adaptiveDisabled {
+                progress.speculation = (result.speculative.proposedTokens,
+                                        result.speculative.acceptedTokens,
+                                        result.speculative.adaptiveDisabled)
+            }
             progress.cacheSource = result.cachedPromptTokens > 0 ? cacheSource : .cold
 
             if !progress.toolCalls.isEmpty {
@@ -1301,6 +1322,11 @@ actor RealInferenceSession {
             droppedTurns: progress.conversationTrim?.droppedTurns ?? 0)
         let statistics = conversations.statistics
         diagnostics.cachedPromptTokens = progress.cachedPromptTokens
+        if let speculation = progress.speculation {
+            diagnostics.draftedTokens = speculation.drafted
+            diagnostics.acceptedDraftTokens = speculation.accepted
+            diagnostics.speculationPaused = speculation.paused
+        }
         diagnostics.conversationCacheSource = progress.cachedPromptTokens == nil
             ? nil : progress.cacheSource.rawValue
         diagnostics.retainedConversations = statistics.retainedConversations
@@ -1368,8 +1394,10 @@ private final class ProgressState: @unchecked Sendable {
     var responseText = ""
     var thinkingText = ""
     var toolCalls: [AppToolCall] = []
+    var reportedPreparingToolCall = false
     var cachedPromptTokens: Int?
     var cacheSource: ConversationStateStore.Source = .cold
+    var speculation: (drafted: Int, accepted: Int, paused: Bool)?
 
     var elapsedDecodeSeconds: Double {
         guard let decodeStart else { return 0 }

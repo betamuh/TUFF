@@ -32,7 +32,7 @@ func makeAppModel(
     modelDirectory: URL? = nil,
     client: any AppInferenceClient = RealInferenceClient(),
     installer: any AppModelInstallerClient
-        = RepackModelInstallerClient(descriptor: .default),
+        = RepackModelInstallerClient(descriptor: .gemma4_26B_A4B),
     otherInstalls: [ModelInstallCoordinator]? = nil,
     visionInstaller: any AppVisionPackInstallerClient
         = RepackVisionPackInstallerClient(),
@@ -46,7 +46,10 @@ func makeAppModel(
     // Never the real cleanup: it would ask a running Background API to unload
     // and remove engines from this Mac's real store.
     deletionCleanup: AppModelDeletionCleanup = .none,
-    providerStore: AppRemoteProviderStore? = nil
+    providerStore: AppRemoteProviderStore? = nil,
+    // Never the real head installer: it would download from Hugging Face.
+    mtpInstaller: any AppMTPHeadInstallerClient = MockMTPHeadInstallerClient(),
+    mcpServers: AppMCPServers? = nil
 ) -> AppModel {
     AppModel(
         modelDirectory: modelDirectory,
@@ -62,5 +65,7 @@ func makeAppModel(
         deviceCapabilities: deviceCapabilities,
         toolStore: toolStore,
         providerStore: providerStore,
-        deletionCleanup: deletionCleanup)
+        deletionCleanup: deletionCleanup,
+        mtpInstaller: mtpInstaller,
+        mcpServers: mcpServers)
 }

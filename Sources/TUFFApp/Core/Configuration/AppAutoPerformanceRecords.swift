@@ -8,11 +8,17 @@ import TUFFRuntimeManagement
 import TUFFRuntimeDescriptions
 
 /// Stores timings and allocation choices only; prompts and responses never
-/// enter tuning records. A source, engine, device, OS or schema change gives a
-/// new identity. Workload classes keep cold/warm and image/text timings apart.
+/// enter tuning records. A change of model files, engine family or major
+/// version, Mac, disk, macOS version or `calibrationRevision` gives a new
+/// identity, so an ordinary app or engine update keeps what Auto learned.
+/// Workload classes keep cold/warm and image/text timings apart.
 public enum AppAutoPerformanceRecords {
     private struct Entry: Codable { let identity: String; let date: Date; let observation: InferencePlanObservation }
-    private struct Records: Codable { var schema = 1; var entries: [Entry] = [] }
+    private struct Records: Codable {
+        var schema = 1
+        var entries: [Entry] = []
+        var calibratedIdentities: [String]? = nil
+    }
     private static let lock = Mutex<Void>(())
     private static let maximumBytes = 1 << 20
     private static var url: URL {
@@ -23,9 +29,19 @@ public enum AppAutoPerformanceRecords {
         return "\(url.path):\(attributes[.modificationDate] ?? ""):\(attributes[.size] ?? "")"
     }
 
+    /// Bump when a change makes old calibrations wrong, such as new planner
+    /// candidates, a different probe, or an engine change that moves the
+    /// cache and residency tradeoffs. Every model then calibrates again once.
+    static let calibrationRevision = "auto-v4"
+
+    /// `engineIdentity` is used only when there is no engine catalog, as in a
+    /// development build. With one, the engine family and major version are
+    /// used, so the app, `tuff prompt` and `tuff serve` share records whatever
+    /// build string each reports.
     public static func identity(summary: ModelWeightLayoutSummary, device: TUFFDeviceCapabilities,
                                 engineIdentity: String? = nil, modelDirectory: URL? = nil) -> String {
-        let engine = engineIdentity ?? (try? InferenceEngineEnvironment.identity(architectureID: summary.architectureID)) ?? "development"
+        let engine = (try? InferenceEngineEnvironment.calibrationGeneration(architectureID: summary.architectureID))
+            ?? engineIdentity ?? "development"
         func systemString(_ name: String) -> String {
             var count = 0
             guard sysctlbyname(name, nil, &count, nil, 0) == 0, count > 0, count <= 4096 else { return "unknown" }
@@ -40,9 +56,12 @@ public enum AppAutoPerformanceRecords {
                 volume = "\(info.f_fsid.val.0):\(info.f_fsid.val.1):\(info.f_bsize)"
             }
         }
-        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SMALL_BLOCK_PREFILL", "TUFF_SHARED_EXPERT_OVERLAP"]
+        let switches = ["TUFF_CONVERSATION_CACHE_MB", "TUFF_EXPERT_LOOKAHEAD", "TUFF_SHARED_EXPERT_OVERLAP"]
             .map { ProcessInfo.processInfo.environment[$0] ?? "default" }.joined(separator: ":")
-        let source = "auto-v3:\(TUFFVersion.current):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(ProcessInfo.processInfo.operatingSystemVersionString)"
+        // macOS major and minor only: a security patch or a new build of the
+        // same release doesn't change GPU or disk speed enough to retune.
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let source = "\(calibrationRevision):\(summary.manifestSHA256):\(summary.weightsSHA256):\(engine):\(volume):\(switches):\(systemString("hw.model")):\(systemString("machdep.cpu.brand_string")):\(device.unifiedMemoryBytes):\(os.majorVersion).\(os.minorVersion)"
         return Sha256Verifier.hashData(Data(source.utf8))
     }
 
@@ -69,28 +88,54 @@ public enum AppAutoPerformanceRecords {
         }
     }
 
+    public static func isCalibrated(identity: String) -> Bool {
+        guard identity.count == 64 else { return false }
+        return lock.withLock { _ in
+            do {
+                let records = try read()
+                if records.calibratedIdentities?.contains(identity) == true {
+                    return true
+                }
+                let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
+                return records.entries.contains { $0.identity == identity && $0.date > cutoff }
+            } catch {
+                // Corrupt, oversized or unreadable storage: suppress automatic
+                // retries until the user explicitly resets Auto learning.
+                return true
+            }
+        }
+    }
+
+    public static func markCalibrated(identity: String) {
+        guard identity.count == 64 else { return }
+        lock.withLock { _ in
+            _ = try? withFileLock {
+                var records = try read()
+                var list = records.calibratedIdentities ?? []
+                if let existing = list.firstIndex(of: identity) {
+                    list.remove(at: existing)
+                }
+                list.append(identity)
+                if list.count > 128 { list = Array(list.suffix(128)) }
+                records.calibratedIdentities = list
+                try write(records)
+            }
+        }
+    }
+
     public static func record(identity: String, observation: InferencePlanObservation) {
         guard accepts(observation), identity.count == 64 else { return }
         lock.withLock { _ in
             // The app, `tuff prompt` and `tuff serve` all add records, so the
             // read-modify-write is also held against other processes.
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                     withIntermediateDirectories: true)
-            let lockFD = open(url.path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            if lockFD >= 0 { flock(lockFD, LOCK_EX) }
-            defer { if lockFD >= 0 { flock(lockFD, LOCK_UN); close(lockFD) } }
             // A corrupt/unknown record remains untouched; Auto safely falls
             // back to calculated allocation until the person resets it.
-            guard var records = try? read() else { return }
-            records.entries.append(.init(identity: identity, date: Date(), observation: observation))
-            records.entries = Array(records.entries.suffix(512))
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            guard let data = try? encoder.encode(records), data.count <= maximumBytes else { return }
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-                _ = chmod(url.path, 0o600)
-            } catch {}
+            _ = try? withFileLock {
+                var records = try read()
+                records.entries.append(.init(identity: identity, date: Date(), observation: observation))
+                records.entries = Array(records.entries.suffix(512))
+                try write(records)
+            }
         }
     }
 
@@ -131,8 +176,39 @@ public enum AppAutoPerformanceRecords {
             guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
                 throw CocoaError(.fileWriteNoPermission)
             }
-            try JSONEncoder().encode(Records()).write(to: url, options: .atomic)
-            guard chmod(url.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+            try withFileLock {
+                try write(Records())
+            }
+        }
+    }
+
+    private static func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let lockFD = open(url.path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(lockFD) }
+        while flock(lockFD, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = flock(lockFD, LOCK_UN) }
+        return try body()
+    }
+
+    private static func write(_ records: Records) throws {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(records)
+        guard data.count <= maximumBytes else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        guard chmod(url.path, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -148,7 +224,8 @@ public enum AppAutoPerformanceRecords {
         let data = try input.read(upToCount: maximumBytes + 1) ?? Data()
         guard data.count <= maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
         let records = try JSONDecoder().decode(Records.self, from: data)
-        guard records.schema == 1, records.entries.count <= 512 else { throw CocoaError(.fileReadCorruptFile) }
+        guard records.schema == 1, records.entries.count <= 512,
+              (records.calibratedIdentities?.count ?? 0) <= 128 else { throw CocoaError(.fileReadCorruptFile) }
         return records
     }
 }

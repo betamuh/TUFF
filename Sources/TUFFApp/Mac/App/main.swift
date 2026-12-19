@@ -3,6 +3,7 @@ import Foundation
 import TUFFAppCore
 import TUFFMacPresentation
 import TUFFCLICore
+import TUFFRepackCLI
 import TUFFServerCore
 
 // The host serves app, HTTP and CLI roles. Inference runs in installed helpers.
@@ -16,9 +17,6 @@ if let status = AppBenchmarkCommand.runIfRequested(
 }
 
 switch ProcessRole(invokedAs: CommandLine.arguments[0]) {
-case .decodeService:
-    FileHandle.standardError.write(Data("Inference helpers are installed with each model in TUFF 9.0.\n".utf8))
-    exit(1)
 case .server:
     Task {
         exit(await RouterServerCommand.main(Array(CommandLine.arguments.dropFirst())))
@@ -26,6 +24,11 @@ case .server:
     dispatchMain()
 case .commandLine:
     exit(CLICommand.main(Array(CommandLine.arguments.dropFirst())))
+case .repack:
+    Task {
+        exit(await RepackCommand.main(CommandLine.arguments))
+    }
+    dispatchMain()
 case .app:
     if #available(macOS 26, *) {
         // AppKit's native frame mask keeps the macOS 26 screenshot geometry.
